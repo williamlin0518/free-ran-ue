@@ -60,6 +60,7 @@ type PduSessionIE struct {
 
 type NrdcIE struct {
 	Enable             bool          `yaml:"enable" valid:"required"`
+	DistributionMode   string        `yaml:"distributionMode"` // flowRule | roundRobin | ecmp
 	DcRanDataPlane     DcDataPlaneIE `yaml:"dcRanDataPlane" valid:"required"`
 	DcLocalDataPlaneIp string        `yaml:"dcLocalDataPlaneIp"`
 }

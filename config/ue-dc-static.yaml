@@ -38,6 +38,7 @@ ue:
 
   nrdc:
     enable: true
+    distributionMode: "flowRule" # flowRule | roundRobin | ecmp
     dcRanDataPlane:
       ip: "10.0.3.1"
       port: 31414

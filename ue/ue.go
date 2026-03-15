@@ -2,12 +2,16 @@ package ue
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/free-ran-ue/free-ran-ue/v2/constant"
@@ -63,7 +67,9 @@ type dcRanDataPlane struct {
 }
 
 type nrdc struct {
-	enable bool
+	enable             bool
+	distributionMode   string
+	roundRobinCounter  uint32
 	dcRanDataPlane
 	dcLocalDataPlaneIp string
 	specifiedFlow      []string
@@ -137,6 +143,13 @@ func NewUe(config *model.UeConfig, logger *logger.UeLogger) *Ue {
 		logger.CfgLog.Errorf("Error converting sst to int: %v", err)
 	}
 
+	distMode := strings.ToLower(strings.TrimSpace(config.Ue.Nrdc.DistributionMode))
+	switch distMode {
+	case "roundrobin", "ecmp", "flowrule":
+	default:
+		distMode = "flowrule"
+	}
+
 	return &Ue{
 		ranControlPlaneIp: config.Ue.RanControlPlaneIp,
 		ranDataPlaneIp:    config.Ue.RanDataPlaneIp,
@@ -177,7 +190,8 @@ func NewUe(config *model.UeConfig, logger *logger.UeLogger) *Ue {
 		},
 
 		nrdc: nrdc{
-			enable: config.Ue.Nrdc.Enable,
+			enable:           config.Ue.Nrdc.Enable,
+			distributionMode: distMode,
 			dcRanDataPlane: dcRanDataPlane{
 				ip:   config.Ue.Nrdc.DcRanDataPlane.Ip,
 				port: config.Ue.Nrdc.DcRanDataPlane.Port,
@@ -801,36 +815,15 @@ func (u *Ue) handleDataPlane(ctx context.Context, wg *sync.WaitGroup) {
 		case <-ctx.Done():
 			goto HANDLE_DATA_PLANE_FINISH
 		case buffer := <-u.readFromTun:
-			if !u.isNrdcEnabled() {
-				n, err := u.ranDataPlaneConn.Write(buffer)
-				if err != nil {
-					if errors.Is(err, net.ErrClosed) {
-						goto HANDLE_DATA_PLANE_FINISH
-					}
-					u.RanLog.Warnf("Error sent to ran data plane: %+v", err)
+			conn := u.pickUplinkPath(buffer)
+			n, err := conn.Write(buffer)
+			if err != nil {
+				if errors.Is(err, net.ErrClosed) {
+					goto HANDLE_DATA_PLANE_FINISH
 				}
-				u.RanLog.Tracef("Sent %d bytes of data to RAN: %+v", n, buffer[:n])
-			} else {
-				if util.IsIpInSpecifiedFlow(buffer, u.nrdc.specifiedFlow) {
-					n, err := u.dcRanDataPlaneConn.Write(buffer)
-					if err != nil {
-						if errors.Is(err, net.ErrClosed) {
-							goto HANDLE_DATA_PLANE_FINISH
-						}
-						u.RanLog.Warnf("Error sent to dc ran data plane: %+v", err)
-					}
-					u.RanLog.Tracef("Sent %d bytes of data to DC RAN: %+v", n, buffer[:n])
-				} else {
-					n, err := u.ranDataPlaneConn.Write(buffer)
-					if err != nil {
-						if errors.Is(err, net.ErrClosed) {
-							goto HANDLE_DATA_PLANE_FINISH
-						}
-						u.RanLog.Warnf("Error sent to ran data plane: %+v", err)
-					}
-					u.RanLog.Tracef("Sent %d bytes of data to RAN: %+v", n, buffer[:n])
-				}
+				u.RanLog.Warnf("Error sent to data plane: %+v", err)
 			}
+			u.RanLog.Tracef("Sent %d bytes of data to RAN: %+v", n, buffer[:n])
 		case buffer := <-u.readFromRan:
 			n, err := u.ueTunnelDevice.Write(buffer)
 			if err != nil {
@@ -842,6 +835,33 @@ func (u *Ue) handleDataPlane(ctx context.Context, wg *sync.WaitGroup) {
 
 HANDLE_DATA_PLANE_FINISH:
 	wg.Done()
+}
+
+func (u *Ue) pickUplinkPath(buffer []byte) net.Conn {
+	if !u.isNrdcEnabled() {
+		return u.ranDataPlaneConn
+	}
+
+	switch u.nrdc.distributionMode {
+	case "roundrobin":
+		idx := atomic.AddUint32(&u.nrdc.roundRobinCounter, 1)
+		if idx%2 == 0 {
+			return u.ranDataPlaneConn
+		}
+		return u.dcRanDataPlaneConn
+
+	case "ecmp":
+		if hashPacket(buffer)%2 == 0 {
+			return u.ranDataPlaneConn
+		}
+		return u.dcRanDataPlaneConn
+
+	default: // "flowrule"
+		if util.IsIpInSpecifiedFlow(buffer, u.nrdc.specifiedFlow) {
+			return u.dcRanDataPlaneConn
+		}
+		return u.ranDataPlaneConn
+	}
 }
 
 func (u *Ue) updateDataPlane() {
@@ -921,6 +941,37 @@ func (u *Ue) get5GmmCapability() *nasType.Capability5GMM {
 		Len:   1,
 		Octet: [13]uint8{0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
 	}
+}
+
+// hashPacket computes an FNV-1a hash over the IPv4 5-tuple (src/dst IP,
+// protocol, src/dst port) so that packets belonging to the same flow always
+// pick the same data-plane path.
+func hashPacket(buf []byte) uint32 {
+	if len(buf) < 20 {
+		return 0
+	}
+	version := buf[0] >> 4
+	if version != 4 {
+		return 0
+	}
+	ihl := int(buf[0]&0x0F) * 4
+	if ihl < 20 || len(buf) < ihl {
+		return 0
+	}
+
+	h := fnv.New32a()
+	h.Write(buf[12:20]) // src IP (4 bytes) + dst IP (4 bytes)
+	h.Write(buf[9:10])  // protocol
+
+	proto := buf[9]
+	if (proto == 6 || proto == 17) && len(buf) >= ihl+4 {
+		var ports [4]byte
+		binary.BigEndian.PutUint16(ports[0:2], binary.BigEndian.Uint16(buf[ihl:ihl+2]))   // src port
+		binary.BigEndian.PutUint16(ports[2:4], binary.BigEndian.Uint16(buf[ihl+2:ihl+4])) // dst port
+		h.Write(ports[:])
+	}
+
+	return h.Sum32()
 }
 
 func (u *Ue) isNrdcEnabled() bool {
