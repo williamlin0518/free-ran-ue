@@ -62,6 +62,7 @@ type NrdcIE struct {
 	Enable             bool          `yaml:"enable" valid:"required"`
 	DcRanDataPlane     DcDataPlaneIE `yaml:"dcRanDataPlane" valid:"required"`
 	DcLocalDataPlaneIp string        `yaml:"dcLocalDataPlaneIp"`
+	SteeringMode       string        `yaml:"steeringMode"` // "default" (specifiedFlow) or "hash" (4-tuple ECMP)
 }
 
 type DcDataPlaneIE struct {

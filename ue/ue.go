@@ -67,6 +67,7 @@ type nrdc struct {
 	dcRanDataPlane
 	dcLocalDataPlaneIp string
 	specifiedFlow      []string
+	steeringMode       string // "default" or "hash"
 	rwLock             sync.RWMutex
 }
 
@@ -184,6 +185,7 @@ func NewUe(config *model.UeConfig, logger *logger.UeLogger) *Ue {
 			},
 			dcLocalDataPlaneIp: config.Ue.Nrdc.DcLocalDataPlaneIp,
 			specifiedFlow:      make([]string, 0),
+			steeringMode:       config.Ue.Nrdc.SteeringMode,
 			rwLock:             sync.RWMutex{},
 		},
 
@@ -811,7 +813,14 @@ func (u *Ue) handleDataPlane(ctx context.Context, wg *sync.WaitGroup) {
 				}
 				u.RanLog.Tracef("Sent %d bytes of data to RAN: %+v", n, buffer[:n])
 			} else {
-				if util.IsIpInSpecifiedFlow(buffer, u.nrdc.specifiedFlow) {
+				sendToSecondary := false
+				if u.nrdc.steeringMode == "hash" {
+					sendToSecondary = steerByHash(buffer)
+				} else {
+					sendToSecondary = util.IsIpInSpecifiedFlow(buffer, u.nrdc.specifiedFlow)
+				}
+
+				if sendToSecondary {
 					n, err := u.dcRanDataPlaneConn.Write(buffer)
 					if err != nil {
 						if errors.Is(err, net.ErrClosed) {

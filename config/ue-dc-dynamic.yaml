@@ -37,11 +37,12 @@ ue:
   accessType: "3GPP_ACCESS" # 3GPP_ACCESS, NON_3GPP_ACCESS
 
   nrdc:
-    enable: false
+    enable: true
     dcRanDataPlane:
       ip: "10.0.3.1"
       port: 31414
     dcLocalDataPlaneIp: "10.0.3.2"
+    steeringMode: "default" # "default" (QoS flow rule) or "hash" (4-tuple ECMP)
 
   ueTunnelDevice: "ueTun"
   ignoreSetupTunnel: false
